@@ -268,6 +268,80 @@ const point = (landmarks, index, w, h) => {
   return p ? { x: p.x * w, y: p.y * h, z: p.z ?? 0, visibility: p.visibility ?? 1 } : null;
 };
 
+/**
+ * Project pose worldLandmarks (meters) into normalized image xy via a similarity
+ * fit against the paired image landmarks. Keep world z for depth/occlusion.
+ * Image landmarks are MediaPipe's calibrated projection of the same joints.
+ */
+function projectWorldLandmarks2D(worldMarks, imageMarks) {
+  if (!worldMarks?.length && !imageMarks?.length) return null;
+  if (!worldMarks?.length) return cloneLandmarks(imageMarks);
+  if (!imageMarks?.length) {
+    return worldMarks.map(p => ({
+      x: p.x,
+      y: p.y,
+      z: p.z ?? 0,
+      visibility: p.visibility ?? 1
+    }));
+  }
+
+  const pairs = [];
+  const count = Math.min(worldMarks.length, imageMarks.length);
+  for (let i = 0; i < count; i++) {
+    const w = worldMarks[i];
+    const im = imageMarks[i];
+    if (!w || !im) continue;
+    if ((im.visibility ?? 1) < 0.25) continue;
+    pairs.push({ w, im });
+  }
+  if (pairs.length < 2) {
+    return imageMarks.map((im, i) => ({
+      x: im.x,
+      y: im.y,
+      z: worldMarks[i]?.z ?? im.z ?? 0,
+      visibility: im.visibility ?? 1
+    }));
+  }
+
+  let cxW = 0;
+  let cyW = 0;
+  let cxI = 0;
+  let cyI = 0;
+  for (const { w, im } of pairs) {
+    cxW += w.x;
+    cyW += w.y;
+    cxI += im.x;
+    cyI += im.y;
+  }
+  const n = pairs.length;
+  cxW /= n;
+  cyW /= n;
+  cxI /= n;
+  cyI /= n;
+
+  let sumWW = 0;
+  let sumII = 0;
+  for (const { w, im } of pairs) {
+    const dwx = w.x - cxW;
+    const dwy = w.y - cyW;
+    const dix = im.x - cxI;
+    const diy = im.y - cyI;
+    sumWW += dwx * dwx + dwy * dwy;
+    sumII += dix * dix + diy * diy;
+  }
+  const scale = sumWW > 1e-12 ? Math.sqrt(sumII / sumWW) : 1;
+
+  return worldMarks.map((w, i) => {
+    const im = imageMarks[i];
+    return {
+      x: (w.x - cxW) * scale + cxI,
+      y: (w.y - cyW) * scale + cyI,
+      z: w.z ?? 0,
+      visibility: im?.visibility ?? 1
+    };
+  });
+}
+
 function smoothPoint(key, p, snapDist = 0) {
   if (!p) return smoothed[key] ?? null;
   const old = smoothed[key];
@@ -614,10 +688,46 @@ function handSideScoreFrom(rows, handIndex) {
   return cat?.score ?? 0;
 }
 
-/** Split HandLandmarker result into subject Left/Right (clone landmarks). */
+/** Pose arm chains: shoulder → elbow → wrist (must be on-screen to accept a hand). */
+const POSE_ARM_IDX = {
+  Left: [11, 13, 15],
+  Right: [12, 14, 16]
+};
+
+/** True if a pose joint is present, visible, and inside the image frame. */
+function isPoseJointOnScreen(poseImage, index) {
+  const p = poseImage?.[index];
+  if (!p) return false;
+  if ((p.visibility ?? 1) < 0.25) return false;
+  // Small margin: joints near the edge still count as "in frame".
+  if (p.x < -0.05 || p.x > 1.05 || p.y < -0.05 || p.y > 1.05) return false;
+  return true;
+}
+
+/**
+ * Require the full pose arm for that side (shoulder/elbow/wrist) before accepting
+ * a HandLandmarker hit — kills phantom opposite-hand detections when that arm
+ * is off-camera.
+ */
+function isPoseArmVisible(poseImage, side) {
+  const indices = POSE_ARM_IDX[side];
+  if (!indices?.length || !poseImage?.length) return false;
+  return indices.every(i => isPoseJointOnScreen(poseImage, i));
+}
+
+/** Drop hands whose pose arm is missing or off-screen (before DETECTION_HOLD). */
+function filterHandsByPoseArm(bySide, poseImage) {
+  return {
+    Left: bySide?.Left && isPoseArmVisible(poseImage, "Left") ? bySide.Left : null,
+    Right: bySide?.Right && isPoseArmVisible(poseImage, "Right") ? bySide.Right : null
+  };
+}
+
+/** Split HandLandmarker result into subject Left/Right (clone image + world). */
 function extractHandsBySide(hands) {
   const out = { Left: null, Right: null };
   const marksList = hands?.landmarks || [];
+  const worldList = hands?.worldLandmarks || [];
   const rows = hands?.handednesses || hands?.handedness || [];
   marksList.forEach((marks, handIndex) => {
     if (!marks?.length) return;
@@ -631,24 +741,32 @@ function extractHandsBySide(hands) {
     if (prev && handSideScoreFrom(rows, handIndex) < handSideScoreFrom(rows, prev.handIndex)) {
       return;
     }
-    out[side] = { marks: cloneLandmarks(marks), handIndex };
+    out[side] = {
+      marks: cloneLandmarks(marks),
+      worldMarks: cloneLandmarks(worldList[handIndex]),
+      handIndex
+    };
   });
   return out;
 }
 
 function buildHandsResult(left, right) {
   const landmarks = [];
+  const worldLandmarks = [];
   const handedness = [];
-  if (left?.marks?.length) {
-    landmarks.push(left.marks);
-    handedness.push([{ categoryName: "Left", score: 1 }]);
-  }
-  if (right?.marks?.length) {
-    landmarks.push(right.marks);
-    handedness.push([{ categoryName: "Right", score: 1 }]);
-  }
+  const sides = [];
+  const pushSide = (entry, label) => {
+    if (!entry?.marks?.length) return;
+    // Image landmarks for 2D stick proportions — world xy×shoulder scale bent fingers.
+    landmarks.push(entry.marks);
+    worldLandmarks.push(entry.worldMarks || null);
+    handedness.push([{ categoryName: label, score: 1 }]);
+    sides.push(label);
+  };
+  pushSide(left, "Left");
+  pushSide(right, "Right");
   if (!landmarks.length) return null;
-  return { landmarks, handedness, handednesses: handedness };
+  return { landmarks, worldLandmarks, handedness, handednesses: handedness, sides };
 }
 
 /** After each detect: freeze last face/pose/hands briefly instead of snapping away. */
@@ -664,13 +782,22 @@ function refreshHeldDetections(now) {
     : null;
   renderFace = holdSample(faceHold, facePresent, facePayload, now);
 
-  const posePresent = !!(latestPose?.landmarks?.[0]);
+  // Prefer worldLandmarks for depth; project to 2D stick coords via image pairing.
+  const poseImage = latestPose?.landmarks?.[0];
+  const poseWorld = latestPose?.worldLandmarks?.[0];
+  const posePresent = !!(poseImage || poseWorld);
   const posePayload = posePresent
-    ? { landmarks: [cloneLandmarks(latestPose.landmarks[0])] }
+    ? {
+        landmarks: [projectWorldLandmarks2D(poseWorld, poseImage)],
+        worldLandmarks: [cloneLandmarks(poseWorld)],
+        imageLandmarks: [cloneLandmarks(poseImage)]
+      }
     : null;
   renderPose = holdSample(poseHold, posePresent, posePayload, now);
 
-  const bySide = extractHandsBySide(latestHands);
+  // Validate against live pose arms BEFORE hold — phantom hands must not enter grace.
+  const bySideRaw = extractHandsBySide(latestHands);
+  const bySide = filterHandsByPoseArm(bySideRaw, poseImage);
   const heldLeft = holdSample(leftHandHold, !!bySide.Left, bySide.Left, now);
   const heldRight = holdSample(rightHandHold, !!bySide.Right, bySide.Right, now);
   renderHands = buildHandsResult(heldLeft, heldRight);
@@ -726,8 +853,10 @@ function drawAvatar() {
   }
 
   // Prefer held render* (grace) so brief losses freeze in place instead of vanishing.
+  // Pose stick: world→2D projected. Hands: image landmarks (correct finger proportions).
   const pose = renderPose?.landmarks?.[0];
   const face = renderFace?.faceBlendshapes?.[0];
+  // FaceLandmarker has no worldLandmarks — keep image mesh for brows/expressions.
   const faceMarks = renderFace?.faceLandmarks?.[0];
 
   const handCount = renderHands?.landmarks?.length ?? 0;
@@ -884,8 +1013,7 @@ function drawAvatar() {
     if (rightShoulder) line(shoulderCenter, rightShoulder);
   }
 
-  // Bind arms by MediaPipe Left/Right. Drawing must NOT depend on this map —
-  // a prior bug skipped drawStickHand when handsBySide failed while handCount > 0.
+  // Bind arms by MediaPipe Left/Right. Hands always paint last (over head) — no z cull.
   let leftArmEnd = leftWrist;
   let rightArmEnd = rightWrist;
   const handsBySide = { Left: null, Right: null };
@@ -927,11 +1055,21 @@ function drawAvatar() {
     if (handsBySide.Right) rightArmEnd = wristOf(handsBySide.Right) || rightArmEnd;
   }
 
-  // Arms: shoulder → elbow → hand wrist (or pose wrist if no hand on that side)
-  drawLimb(leftShoulder, leftElbow, leftArmEnd, !handsBySide.Left);
-  drawLimb(rightShoulder, rightElbow, rightArmEnd, !handsBySide.Right);
+  // Pose arm on-screen but no real/held hand → placeholder at pose wrist (15/16).
+  const poseImgForArm = renderPose?.imageLandmarks?.[0];
+  const usePlaceholder = (side) =>
+    !handsBySide[side] && isPoseArmVisible(poseImgForArm, side);
 
-  // Always draw every held/live hand in renderHands (status count comes from here).
+  const leftPlaceholder = usePlaceholder("Left");
+  const rightPlaceholder = usePlaceholder("Right");
+
+  // Draw order: body/limbs → head → hands last (always on top of face).
+  drawLimb(leftShoulder, leftElbow, leftArmEnd, !handsBySide.Left && !leftPlaceholder);
+  drawLimb(rightShoulder, rightElbow, rightArmEnd, !handsBySide.Right && !rightPlaceholder);
+
+  if (headCenter) drawHead(headCenter, headRadius, tilt, face, faceMarks, w, h);
+
+  // Real image-landmark hands (then placeholders) — last so they cover the head.
   if (handCount > 0 && renderHands?.landmarks) {
     const prevWidth = ctx.lineWidth;
     ctx.lineWidth = Math.max(3, headRadius * 0.07);
@@ -944,8 +1082,15 @@ function drawAvatar() {
     ctx.lineWidth = prevWidth;
   }
 
-  // Head
-  if (headCenter) drawHead(headCenter, headRadius, tilt, face, faceMarks, w, h);
+  const handStroke = Math.max(3, headRadius * 0.07);
+  const placeholderSize = clamp(headRadius * 0.28, 14, 36);
+  if (leftPlaceholder || rightPlaceholder) {
+    const prevWidth = ctx.lineWidth;
+    ctx.lineWidth = handStroke;
+    if (leftPlaceholder) drawPlaceholderHand(leftWrist, leftElbow, placeholderSize);
+    if (rightPlaceholder) drawPlaceholderHand(rightWrist, rightElbow, placeholderSize);
+    ctx.lineWidth = prevWidth;
+  }
 
   if (debugEnabled() && pose) {
     [leftShoulder, rightShoulder, leftElbow, rightElbow, leftWrist, rightWrist, leftHip, rightHip].forEach(p => {
@@ -980,13 +1125,9 @@ function drawAvatar() {
     }
   }
 
-  function drawStickHand(landmarks, handIndex, width, height, snapDist = 0) {
-    if (!landmarks?.length) return;
-    const pts = landmarks.map((lm, i) =>
-      smoothPoint(`hand${handIndex}_${i}`, { x: lm.x * width, y: lm.y * height }, snapDist)
-    );
-
-    // Closed palm polygon (filled), matching head fill/stroke style.
+  /** Shared stick-hand paint: dark palm fill + white stroke/fingers (real + placeholder). */
+  function paintStickHandPoints(pts) {
+    if (!pts?.length) return;
     const palm = HAND_PALM.map(i => pts[i]).filter(Boolean);
     if (palm.length >= 3) {
       ctx.beginPath();
@@ -1006,11 +1147,18 @@ function drawAvatar() {
       ctx.stroke();
     }
 
-    // Fingers remain stick lines from each MCP/CMC out to the tip.
     ctx.strokeStyle = "#f8fafc";
     for (const [ia, ib] of HAND_FINGER_CONNECTIONS) {
       line(pts[ia], pts[ib]);
     }
+  }
+
+  function drawStickHand(landmarks, handIndex, width, height, snapDist = 0) {
+    if (!landmarks?.length) return;
+    const pts = landmarks.map((lm, i) =>
+      smoothPoint(`hand${handIndex}_${i}`, { x: lm.x * width, y: lm.y * height }, snapDist)
+    );
+    paintStickHandPoints(pts);
 
     if (debugEnabled()) {
       pts.forEach(p => {
@@ -1021,6 +1169,49 @@ function drawAvatar() {
         ctx.fill();
       });
     }
+  }
+
+  /**
+   * Open-palm stub at the pose wrist when HandLandmarker has no real/held hand.
+   * Builds a simplified 21-point hand and paints via paintStickHandPoints — same
+   * colors, opacity, and stroke as a detected stick hand.
+   */
+  function drawPlaceholderHand(wrist, elbow, size) {
+    if (!wrist) return;
+    let dx = 0;
+    let dy = 1;
+    if (elbow) {
+      dx = wrist.x - elbow.x;
+      dy = wrist.y - elbow.y;
+      const len = Math.hypot(dx, dy) || 1;
+      dx /= len;
+      dy /= len;
+    }
+    const px = -dy;
+    const py = dx;
+    const at = (along, across) => ({
+      x: wrist.x + dx * along * size + px * across * size,
+      y: wrist.y + dy * along * size + py * across * size
+    });
+
+    // Synthetic MediaPipe-like topology: wrist + 4 joints per finger.
+    const pts = new Array(21);
+    pts[0] = { x: wrist.x, y: wrist.y };
+    // Thumb (slightly aside), then index→pinky across the palm.
+    const fingers = [
+      { base: 1, across: -0.85, joints: [0.35, 0.55, 0.75, 0.95], spread: [-0.55, -0.7, -0.85, -0.95] },
+      { base: 5, across: -0.45, joints: [0.55, 0.9, 1.2, 1.45], spread: [-0.45, -0.42, -0.4, -0.38] },
+      { base: 9, across: -0.1, joints: [0.6, 1.0, 1.35, 1.65], spread: [-0.1, -0.08, -0.05, -0.02] },
+      { base: 13, across: 0.25, joints: [0.55, 0.95, 1.25, 1.5], spread: [0.25, 0.28, 0.3, 0.32] },
+      { base: 17, across: 0.55, joints: [0.5, 0.85, 1.1, 1.3], spread: [0.55, 0.58, 0.6, 0.62] }
+    ];
+    for (const f of fingers) {
+      for (let j = 0; j < 4; j++) {
+        pts[f.base + j] = at(f.joints[j], f.spread[j]);
+      }
+    }
+
+    paintStickHandPoints(pts);
   }
 }
 
